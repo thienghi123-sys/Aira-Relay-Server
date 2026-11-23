@@ -1,0 +1,15 @@
+{
+  "name": "aira-pvp-relay-server",
+  "version": "1.0.0",
+  "description": "Lightweight 6-digit room WebSocket relay server for Project Aira 2.0 PvP 1v1",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
