@@ -4,7 +4,8 @@ const http = require('http');
 const { WebSocketServer, WebSocket } = require('ws');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
-const HEARTBEAT_INTERVAL_MS = 25000;
+const HEARTBEAT_CHECK_INTERVAL_MS = 10000;
+const CLIENT_INACTIVITY_TIMEOUT_MS = 25000;
 
 /**
  * rooms: Map<string, {
@@ -29,8 +30,16 @@ function generateUniqueRoomCode() {
 }
 
 function sendJson(ws, obj) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(obj));
+  try {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj), (err) => {
+        if (err) {
+          // Ignore send errors on closing socket
+        }
+      });
+    }
+  } catch {
+    // Ignore synchronous send errors
   }
 }
 
@@ -85,15 +94,16 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server });
 
 wss.on('connection', (ws) => {
-  ws.isAlive = true;
+  ws._lastActivityMs = Date.now();
   ws._roomCode = null;
   ws._role = null;
 
   ws.on('pong', () => {
-    ws.isAlive = true;
+    ws._lastActivityMs = Date.now();
   });
 
   ws.on('message', (data, isBinary) => {
+    ws._lastActivityMs = Date.now();
     if (isBinary) return;
 
     const rawText = typeof data === 'string' ? data : data.toString('utf8');
@@ -202,8 +212,16 @@ wss.on('connection', (ws) => {
         if (!room) return;
 
         const targetWs = ws === room.hostWs ? room.guestWs : room.hostWs;
-        if (targetWs && targetWs.readyState === WebSocket.OPEN) {
-          targetWs.send(rawText);
+        try {
+          if (targetWs && targetWs.readyState === WebSocket.OPEN) {
+            targetWs.send(rawText, (err) => {
+              if (err) {
+                // Ignore send errors on closing socket
+              }
+            });
+          }
+        } catch {
+          // Ignore synchronous send errors
         }
       }
     }
@@ -218,20 +236,24 @@ wss.on('connection', (ws) => {
   });
 });
 
+// Application-level activity watchdog (avoids ws.ping() control frame conflicts on Android SslStream)
 const heartbeatTimer = setInterval(() => {
+  const now = Date.now();
   wss.clients.forEach((ws) => {
-    if (ws.isAlive === false) {
+    if (now - (ws._lastActivityMs || 0) > CLIENT_INACTIVITY_TIMEOUT_MS) {
       removeFromRoom(ws, 'Mất kết nối (timeout).');
-      return ws.terminate();
-    }
-    ws.isAlive = false;
-    try {
-      ws.ping();
-    } catch {
-      // Ignore ping error on closing socket
+      try {
+        ws.terminate();
+      } catch {
+        // Ignore terminate error on closed socket
+      }
     }
   });
-}, HEARTBEAT_INTERVAL_MS);
+}, HEARTBEAT_CHECK_INTERVAL_MS);
+
+wss.on('error', (err) => {
+  console.error('[Relay] WebSocketServer error:', err && err.message ? err.message : err);
+});
 
 wss.on('close', () => {
   clearInterval(heartbeatTimer);
