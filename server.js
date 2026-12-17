@@ -1,23 +1,44 @@
 'use strict';
 
+const crypto = require('crypto');
 const http = require('http');
 const { WebSocketServer, WebSocket } = require('ws');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const HEARTBEAT_CHECK_INTERVAL_MS = 10000;
 const CLIENT_INACTIVITY_TIMEOUT_MS = 25000;
+const RECONNECT_GRACE_MS = 6000;
 
 /**
  * rooms: Map<string, {
  *   code: string,
- *   hostWs: WebSocket,
+ *   hostWs: WebSocket | null,
  *   guestWs: WebSocket | null,
  *   hostName: string,
  *   guestName: string,
+ *   hostToken: string,
+ *   guestToken: string | null,
+ *   hostGraceTimer: NodeJS.Timeout | null,
+ *   guestGraceTimer: NodeJS.Timeout | null,
  *   createdAt: number
  * }>
  */
 const rooms = new Map();
+
+function generateSessionToken() {
+  return crypto.randomBytes(16).toString('hex');
+}
+
+function clearGraceTimer(room, role) {
+  if (!room) return;
+  if (role === 'host' && room.hostGraceTimer) {
+    clearTimeout(room.hostGraceTimer);
+    room.hostGraceTimer = null;
+  } else if (role === 'guest' && room.guestGraceTimer) {
+    clearTimeout(room.guestGraceTimer);
+    room.guestGraceTimer = null;
+  }
+}
 
 function generateUniqueRoomCode() {
   for (let attempt = 0; attempt < 1000; attempt++) {
@@ -45,6 +66,7 @@ function sendJson(ws, obj) {
 
 function removeFromRoom(ws, reason) {
   const code = ws._roomCode;
+  const role = ws._role;
   if (!code) return;
 
   const room = rooms.get(code);
@@ -53,7 +75,9 @@ function removeFromRoom(ws, reason) {
 
   if (!room) return;
 
-  if (room.hostWs === ws) {
+  if (room.hostWs === ws || (role === 'host' && !room.hostWs)) {
+    clearGraceTimer(room, 'host');
+    clearGraceTimer(room, 'guest');
     if (room.guestWs && room.guestWs.readyState === WebSocket.OPEN) {
       room.guestWs._roomCode = null;
       room.guestWs._role = null;
@@ -65,17 +89,76 @@ function removeFromRoom(ws, reason) {
     }
     rooms.delete(code);
     console.log(`[Relay] Room ${code} closed (host left). Active rooms: ${rooms.size}`);
-  } else if (room.guestWs === ws) {
+  } else if (room.guestWs === ws || (role === 'guest' && !room.guestWs)) {
+    clearGraceTimer(room, 'guest');
     room.guestWs = null;
     room.guestName = '';
+    room.guestToken = null;
     if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
       sendJson(room.hostWs, {
         type: 'peer_left',
         role: 'guest',
         reason: reason || 'Đối thủ đã rời phòng.'
       });
+    } else if (!room.hostWs && !room.hostGraceTimer) {
+      rooms.delete(code);
     }
     console.log(`[Relay] Guest left room ${code}. Active rooms: ${rooms.size}`);
+  }
+}
+
+function startReconnectGrace(ws) {
+  const code = ws._roomCode;
+  const role = ws._role;
+  ws._roomCode = null;
+  ws._role = null;
+
+  if (!code || (role !== 'host' && role !== 'guest')) return;
+  const room = rooms.get(code);
+  if (!room) return;
+
+  if (role === 'host') {
+    if (room.hostWs !== ws) return;
+    room.hostWs = null;
+    clearGraceTimer(room, 'host');
+    room.hostGraceTimer = setTimeout(() => {
+      room.hostGraceTimer = null;
+      if (rooms.get(code) !== room || room.hostWs) return;
+      clearGraceTimer(room, 'guest');
+      if (room.guestWs && room.guestWs.readyState === WebSocket.OPEN) {
+        room.guestWs._roomCode = null;
+        room.guestWs._role = null;
+        sendJson(room.guestWs, {
+          type: 'peer_left',
+          role: 'host',
+          reason: 'Kết nối đã đóng.'
+        });
+      }
+      rooms.delete(code);
+      console.log(`[Relay] Room ${code} closed (host reconnect grace expired). Active rooms: ${rooms.size}`);
+    }, RECONNECT_GRACE_MS);
+    console.log(`[Relay] Host disconnected from room ${code}; keeping slot for ${RECONNECT_GRACE_MS}ms grace.`);
+  } else if (role === 'guest') {
+    if (room.guestWs !== ws) return;
+    room.guestWs = null;
+    clearGraceTimer(room, 'guest');
+    room.guestGraceTimer = setTimeout(() => {
+      room.guestGraceTimer = null;
+      if (rooms.get(code) !== room || room.guestWs) return;
+      room.guestName = '';
+      room.guestToken = null;
+      if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+        sendJson(room.hostWs, {
+          type: 'peer_left',
+          role: 'guest',
+          reason: 'Kết nối đã đóng.'
+        });
+      } else if (!room.hostWs && !room.hostGraceTimer) {
+        rooms.delete(code);
+      }
+      console.log(`[Relay] Guest reconnect grace expired in room ${code}. Active rooms: ${rooms.size}`);
+    }, RECONNECT_GRACE_MS);
+    console.log(`[Relay] Guest disconnected from room ${code}; keeping slot for ${RECONNECT_GRACE_MS}ms grace.`);
   }
 }
 
@@ -97,6 +180,7 @@ wss.on('connection', (ws) => {
   ws._lastActivityMs = Date.now();
   ws._roomCode = null;
   ws._role = null;
+  ws._intentionalLeave = false;
 
   ws.on('pong', () => {
     ws._lastActivityMs = Date.now();
@@ -137,19 +221,31 @@ wss.on('connection', (ws) => {
         }
 
         const hostName = String(msg.name || 'Player 1').slice(0, 24);
+        const hostToken = generateSessionToken();
         rooms.set(code, {
           code,
           hostWs: ws,
           guestWs: null,
           hostName,
           guestName: '',
+          hostToken,
+          guestToken: null,
+          hostGraceTimer: null,
+          guestGraceTimer: null,
           createdAt: Date.now()
         });
 
         ws._roomCode = code;
         ws._role = 'host';
+        ws._intentionalLeave = false;
 
-        sendJson(ws, { type: 'room_created', code, hostName });
+        sendJson(ws, {
+          type: 'room_created',
+          code,
+          role: 'host',
+          sessionToken: hostToken,
+          hostName
+        });
         console.log(`[Relay] Room ${code} created by "${hostName}". Active rooms: ${rooms.size}`);
         return;
       }
@@ -167,7 +263,7 @@ wss.on('connection', (ws) => {
           return;
         }
 
-        if (room.guestWs && room.guestWs.readyState === WebSocket.OPEN) {
+        if ((room.guestWs && room.guestWs.readyState === WebSocket.OPEN) || room.guestGraceTimer) {
           sendJson(ws, { type: 'error', message: `Phòng ${code} đã đủ 2 người chơi (2/2).` });
           return;
         }
@@ -177,14 +273,20 @@ wss.on('connection', (ws) => {
         }
 
         const guestName = String(msg.name || 'Player 2').slice(0, 24);
+        const guestToken = generateSessionToken();
         room.guestWs = ws;
         room.guestName = guestName;
+        room.guestToken = guestToken;
+        clearGraceTimer(room, 'guest');
         ws._roomCode = code;
         ws._role = 'guest';
+        ws._intentionalLeave = false;
 
         sendJson(ws, {
           type: 'room_joined',
           code,
+          role: 'guest',
+          sessionToken: guestToken,
           hostName: room.hostName,
           guestName
         });
@@ -199,7 +301,69 @@ wss.on('connection', (ws) => {
         return;
       }
 
+      case 'rejoin_room': {
+        const code = String(msg.code || '').trim();
+        const role = msg.role === 'host' || msg.role === 'guest' ? msg.role : '';
+        const sessionToken = typeof msg.sessionToken === 'string' ? msg.sessionToken.trim() : '';
+
+        const room = rooms.get(code);
+        if (!room || !role || !sessionToken) {
+          sendJson(ws, { type: 'error', message: 'Không thể nối lại phòng (phòng đã đóng hoặc token không hợp lệ).' });
+          return;
+        }
+
+        const expectedToken = role === 'host' ? room.hostToken : room.guestToken;
+        if (!expectedToken || sessionToken !== expectedToken) {
+          sendJson(ws, { type: 'error', message: 'Không thể nối lại phòng (phòng đã đóng hoặc token không hợp lệ).' });
+          return;
+        }
+
+        const existingWs = role === 'host' ? room.hostWs : room.guestWs;
+        if (existingWs && existingWs !== ws) {
+          existingWs._roomCode = null;
+          existingWs._role = null;
+          existingWs._intentionalLeave = true;
+          try {
+            existingWs.terminate();
+          } catch {
+            // Ignore terminate error on dead socket
+          }
+        }
+
+        if (ws._roomCode && ws._roomCode !== code) {
+          removeFromRoom(ws, 'Chuyển phòng.');
+        }
+
+        clearGraceTimer(room, role);
+        if (role === 'host') {
+          room.hostWs = ws;
+        } else {
+          room.guestWs = ws;
+        }
+        ws._roomCode = code;
+        ws._role = role;
+        ws._intentionalLeave = false;
+        ws._lastActivityMs = Date.now();
+
+        sendJson(ws, {
+          type: 'room_rejoined',
+          code,
+          role,
+          hostName: room.hostName,
+          guestName: room.guestName
+        });
+
+        const peerWs = role === 'host' ? room.guestWs : room.hostWs;
+        if (peerWs && peerWs.readyState === WebSocket.OPEN) {
+          sendJson(peerWs, { type: 'peer_rejoined', role });
+        }
+
+        console.log(`[Relay] ${role} rejoined room ${code}.`);
+        return;
+      }
+
       case 'leave_room': {
+        ws._intentionalLeave = true;
         removeFromRoom(ws, 'Người chơi đã rời phòng.');
         return;
       }
@@ -227,12 +391,18 @@ wss.on('connection', (ws) => {
     }
   });
 
-  ws.on('close', () => {
-    removeFromRoom(ws, 'Kết nối đã đóng.');
+  ws.on('close', (code, reason) => {
+    const reasonText = Buffer.isBuffer(reason) ? reason.toString('utf8') : String(reason || '');
+    console.log(`[Relay] Socket closed (code=${code}, reason="${reasonText}", room=${ws._roomCode || 'none'}, role=${ws._role || 'none'}, intentional=${Boolean(ws._intentionalLeave)})`);
+    if (ws._intentionalLeave) {
+      removeFromRoom(ws, 'Người chơi đã rời phòng.');
+      return;
+    }
+    startReconnectGrace(ws);
   });
 
-  ws.on('error', () => {
-    removeFromRoom(ws, 'Lỗi kết nối.');
+  ws.on('error', (err) => {
+    console.warn(`[Relay] Socket error (room=${ws._roomCode || 'none'}, role=${ws._role || 'none'}): ${err && err.message ? err.message : err}`);
   });
 });
 
@@ -257,6 +427,11 @@ wss.on('error', (err) => {
 
 wss.on('close', () => {
   clearInterval(heartbeatTimer);
+  rooms.forEach((room) => {
+    clearGraceTimer(room, 'host');
+    clearGraceTimer(room, 'guest');
+  });
+  rooms.clear();
 });
 
 server.listen(PORT, '0.0.0.0', () => {
