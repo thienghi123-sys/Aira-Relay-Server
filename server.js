@@ -50,6 +50,80 @@ function generateUniqueRoomCode() {
   return null;
 }
 
+const EPHEMERAL_PACKET_TYPES = new Set([
+  'state',
+  'pvp_ping',
+  'pvp_pong',
+  'pvp_fx',
+  'domain_clash'
+]);
+
+const MAX_GRACE_QUEUE_LENGTH = 32;
+const REJOIN_FLUSH_INITIAL_DELAY_MS = 35;
+const REJOIN_FLUSH_STEP_DELAY_MS = 12;
+
+function enqueuePendingPacket(queue, msg, rawText) {
+  if (!queue || !msg || !msg.type || EPHEMERAL_PACKET_TYPES.has(msg.type)) {
+    return;
+  }
+
+  const relSeq = typeof msg.relSeq === 'number' && msg.relSeq > 0 ? msg.relSeq : 0;
+  const epoch = typeof msg.matchEpoch === 'number' ? msg.matchEpoch : (typeof msg.epoch === 'number' ? msg.epoch : 0);
+
+  if (msg.type === 'lobby_state' || msg.type === 'client_select') {
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (queue[i].type === msg.type) {
+        queue.splice(i, 1);
+      }
+    }
+  } else if (relSeq > 0) {
+    for (let i = 0; i < queue.length; i++) {
+      if (queue[i].type === msg.type && queue[i].relSeq === relSeq && queue[i].epoch === epoch) {
+        return;
+      }
+    }
+  }
+
+  while (queue.length >= MAX_GRACE_QUEUE_LENGTH) {
+    queue.shift();
+  }
+  queue.push({ type: msg.type, relSeq, epoch, raw: rawText });
+}
+
+function flushPendingPacketsPaced(ws, room, code, role, toFlush) {
+  if (!toFlush || toFlush.length === 0) return;
+  let index = 0;
+
+  const sendNext = () => {
+    if (index >= toFlush.length) return;
+    if (rooms.get(code) !== room || ws.readyState !== WebSocket.OPEN || ws._roomCode !== code) {
+      return;
+    }
+
+    const activeRoleWs = role === 'host' ? room.hostWs : room.guestWs;
+    if (activeRoleWs !== ws) {
+      return;
+    }
+
+    try {
+      ws.send(toFlush[index].raw, (err) => {
+        if (err) {
+          // Ignore send errors on closing socket
+        }
+      });
+    } catch {
+      return;
+    }
+
+    index++;
+    if (index < toFlush.length) {
+      setTimeout(sendNext, REJOIN_FLUSH_STEP_DELAY_MS);
+    }
+  };
+
+  setTimeout(sendNext, REJOIN_FLUSH_INITIAL_DELAY_MS);
+}
+
 function sendJson(ws, obj) {
   try {
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -365,20 +439,8 @@ wss.on('connection', (ws) => {
         const pendingQueue = role === 'host' ? room.pendingForHost : room.pendingForGuest;
         if (pendingQueue && pendingQueue.length > 0) {
           const toFlush = pendingQueue.splice(0, pendingQueue.length);
-          for (let i = 0; i < toFlush.length; i++) {
-            try {
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(toFlush[i], (err) => {
-                  if (err) {
-                    // Ignore send errors on closing socket
-                  }
-                });
-              }
-            } catch {
-              // Ignore synchronous send errors
-            }
-          }
-          console.log(`[Relay] Flushed ${toFlush.length} buffered packet(s) to ${role} in room ${code}.`);
+          flushPendingPacketsPaced(ws, room, code, role, toFlush);
+          console.log(`[Relay] Scheduled paced flush of ${toFlush.length} buffered packet(s) to ${role} in room ${code}.`);
         }
 
         const peerWs = role === 'host' ? room.guestWs : room.hostWs;
@@ -412,16 +474,13 @@ wss.on('connection', (ws) => {
                 // Ignore send errors on closing socket
               }
             });
-          } else if (msg.type !== 'state') {
+          } else if (!EPHEMERAL_PACKET_TYPES.has(msg.type)) {
             const targetInGrace = isFromHost
               ? (!room.guestWs && Boolean(room.guestGraceTimer))
               : (!room.hostWs && Boolean(room.hostGraceTimer));
             if (targetInGrace) {
               const queue = isFromHost ? room.pendingForGuest : room.pendingForHost;
-              if (queue.length >= 64) {
-                queue.shift();
-              }
-              queue.push(rawText);
+              enqueuePendingPacket(queue, msg, rawText);
             }
           }
         } catch {
