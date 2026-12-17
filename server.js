@@ -8,18 +8,33 @@ const PORT = parseInt(process.env.PORT || '8080', 10);
 const HEARTBEAT_CHECK_INTERVAL_MS = 10000;
 const CLIENT_INACTIVITY_TIMEOUT_MS = 25000;
 const RECONNECT_GRACE_MS = 6000;
+const LOBBY_CHAT_COOLDOWN_MS = 400;
+const MAX_ROOM_NAME_LEN = 28;
+const MAX_PLAYER_NAME_LEN = 24;
+const MAX_CHAT_TEXT_LEN = 120;
 
 /**
  * rooms: Map<string, {
  *   code: string,
+ *   roomName: string,
+ *   password: string,
+ *   isPrivate: boolean,
+ *   mode: '1v1' | '3v3',
+ *   phase: 'lobby' | 'select' | 'match',
  *   hostWs: WebSocket | null,
  *   guestWs: WebSocket | null,
  *   hostName: string,
  *   guestName: string,
+ *   hostProfile: object,
+ *   guestProfile: object | null,
+ *   guestReady: boolean,
+ *   lastChatAtByRole: { host: number, guest: number },
  *   hostToken: string,
  *   guestToken: string | null,
  *   hostGraceTimer: NodeJS.Timeout | null,
  *   guestGraceTimer: NodeJS.Timeout | null,
+ *   pendingForHost: Array,
+ *   pendingForGuest: Array,
  *   createdAt: number
  * }>
  */
@@ -27,6 +42,122 @@ const rooms = new Map();
 
 function generateSessionToken() {
   return crypto.randomBytes(16).toString('hex');
+}
+
+function sanitizeText(value, maxLen, fallback = '') {
+  if (value === undefined || value === null) return fallback;
+  const cleaned = String(value).replace(/[\r\n\t]+/g, ' ').trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, maxLen);
+}
+
+function normalizeMode(mode) {
+  return String(mode || '').trim().toLowerCase() === '3v3' ? '3v3' : '1v1';
+}
+
+function normalizeProfile(rawProfile, fallbackName) {
+  const src = rawProfile && typeof rawProfile === 'object' ? rawProfile : {};
+  const name = sanitizeText(src.name, MAX_PLAYER_NAME_LEN, sanitizeText(fallbackName, MAX_PLAYER_NAME_LEN, 'Player'));
+  const avatarParsed = parseInt(src.avatarId, 10);
+  const avatarId = Number.isFinite(avatarParsed) ? Math.max(0, Math.min(9, avatarParsed)) : 0;
+  const rankLabel = sanitizeText(src.rankLabel, 24, 'Tân Thủ');
+  const winsParsed = parseInt(src.wins, 10);
+  const wins = Number.isFinite(winsParsed) ? Math.max(0, winsParsed) : 0;
+  const matchesParsed = parseInt(src.totalMatches, 10);
+  const totalMatches = Number.isFinite(matchesParsed) ? Math.max(wins, matchesParsed) : wins;
+  const pingParsed = Number(src.pingMs);
+  const pingMs = Number.isFinite(pingParsed) && pingParsed >= 0 ? Math.min(999, Math.round(pingParsed)) : -1;
+
+  return {
+    name,
+    avatarId,
+    rankLabel,
+    wins,
+    totalMatches,
+    pingMs
+  };
+}
+
+function buildRoomStateSnapshot(room) {
+  return {
+    code: room.code,
+    roomName: room.roomName,
+    hasPassword: Boolean(room.password),
+    isPrivate: Boolean(room.isPrivate),
+    mode: room.mode,
+    phase: room.phase,
+    hostName: room.hostName,
+    guestName: room.guestName,
+    hostConnected: Boolean(room.hostWs && room.hostWs.readyState === WebSocket.OPEN),
+    guestConnected: Boolean(room.guestWs && room.guestWs.readyState === WebSocket.OPEN),
+    guestReady: Boolean(room.guestReady),
+    hostProfile: room.hostProfile,
+    guestProfile: room.guestProfile,
+    createdAt: room.createdAt
+  };
+}
+
+function sendRoomStateSync(room, targetWs = null) {
+  if (!room) return;
+  const payload = {
+    type: 'room_state_sync',
+    ...buildRoomStateSnapshot(room)
+  };
+  if (targetWs) {
+    sendJson(targetWs, payload);
+    return;
+  }
+  if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+    sendJson(room.hostWs, payload);
+  }
+  if (room.guestWs && room.guestWs.readyState === WebSocket.OPEN) {
+    sendJson(room.guestWs, payload);
+  }
+}
+
+function broadcastLobbyChat(room, payload) {
+  if (!room) return;
+  if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+    sendJson(room.hostWs, payload);
+  }
+  if (room.guestWs && room.guestWs.readyState === WebSocket.OPEN) {
+    sendJson(room.guestWs, payload);
+  }
+}
+
+function broadcastSystemChat(room, text) {
+  if (!room || !text) return;
+  broadcastLobbyChat(room, {
+    type: 'lobby_chat',
+    senderRole: 'system',
+    senderName: 'HỆ THỐNG',
+    avatarId: -1,
+    text,
+    ts: Date.now()
+  });
+}
+
+function getPublicRoomsList() {
+  const result = [];
+  rooms.forEach((room) => {
+    if (!room.hostWs || room.hostWs.readyState !== WebSocket.OPEN) return;
+    if (room.phase !== 'lobby') return;
+    if (room.isPrivate) return;
+    if ((room.guestWs && room.guestWs.readyState === WebSocket.OPEN) || room.guestGraceTimer) return;
+
+    result.push({
+      code: room.code,
+      roomName: room.roomName,
+      hostName: room.hostName,
+      mode: room.mode,
+      hasPassword: Boolean(room.password),
+      playersCount: 1,
+      maxPlayers: 2,
+      createdAt: room.createdAt
+    });
+  });
+  result.sort((a, b) => b.createdAt - a.createdAt);
+  return result;
 }
 
 function clearGraceTimer(room, role) {
@@ -138,6 +269,21 @@ function sendJson(ws, obj) {
   }
 }
 
+function resetGuestSlotInRoom(room) {
+  if (!room) return;
+  clearGraceTimer(room, 'guest');
+  room.guestWs = null;
+  room.guestName = '';
+  room.guestProfile = null;
+  room.guestReady = false;
+  room.guestToken = null;
+  room.lastChatAtByRole.guest = 0;
+  room.pendingForGuest.length = 0;
+  if (room.phase !== 'match') {
+    room.phase = 'lobby';
+  }
+}
+
 function removeFromRoom(ws, reason) {
   const code = ws._roomCode;
   const role = ws._role;
@@ -166,17 +312,18 @@ function removeFromRoom(ws, reason) {
     rooms.delete(code);
     console.log(`[Relay] Room ${code} closed (host left). Active rooms: ${rooms.size}`);
   } else if (room.guestWs === ws || (role === 'guest' && !room.guestWs)) {
-    clearGraceTimer(room, 'guest');
-    room.guestWs = null;
-    room.guestName = '';
-    room.guestToken = null;
-    room.pendingForGuest.length = 0;
+    const prevGuestName = room.guestName;
+    resetGuestSlotInRoom(room);
     if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
       sendJson(room.hostWs, {
         type: 'peer_left',
         role: 'guest',
         reason: reason || 'Đối thủ đã rời phòng.'
       });
+      sendRoomStateSync(room, room.hostWs);
+      if (prevGuestName) {
+        broadcastSystemChat(room, `${prevGuestName} đã rời phòng.`);
+      }
     } else if (!room.hostWs && !room.hostGraceTimer) {
       rooms.delete(code);
     }
@@ -224,15 +371,18 @@ function startReconnectGrace(ws) {
     room.guestGraceTimer = setTimeout(() => {
       room.guestGraceTimer = null;
       if (rooms.get(code) !== room || room.guestWs) return;
-      room.guestName = '';
-      room.guestToken = null;
-      room.pendingForGuest.length = 0;
+      const prevGuestName = room.guestName;
+      resetGuestSlotInRoom(room);
       if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
         sendJson(room.hostWs, {
           type: 'peer_left',
           role: 'guest',
           reason: 'Kết nối đã đóng.'
         });
+        sendRoomStateSync(room, room.hostWs);
+        if (prevGuestName) {
+          broadcastSystemChat(room, `${prevGuestName} đã mất kết nối.`);
+        }
       } else if (!room.hostWs && !room.hostGraceTimer) {
         rooms.delete(code);
       }
@@ -242,11 +392,72 @@ function startReconnectGrace(ws) {
   }
 }
 
+function completeGuestJoinRoom(ws, room, msg) {
+  if (ws._roomCode) {
+    removeFromRoom(ws, 'Chuyển phòng.');
+  }
+
+  const fallbackName = sanitizeText(msg.name, MAX_PLAYER_NAME_LEN, 'Player 2');
+  const guestProfile = normalizeProfile(msg.profile, fallbackName);
+  const guestName = guestProfile.name;
+  const guestToken = generateSessionToken();
+
+  clearGraceTimer(room, 'guest');
+  room.guestWs = ws;
+  room.guestName = guestName;
+  room.guestProfile = guestProfile;
+  room.guestReady = false;
+  room.guestToken = guestToken;
+  room.lastChatAtByRole.guest = 0;
+  room.pendingForGuest.length = 0;
+  ws._roomCode = room.code;
+  ws._role = 'guest';
+  ws._intentionalLeave = false;
+
+  const snapshot = buildRoomStateSnapshot(room);
+
+  sendJson(ws, {
+    type: 'room_joined',
+    code: room.code,
+    role: 'guest',
+    sessionToken: guestToken,
+    hostName: room.hostName,
+    guestName,
+    roomState: snapshot
+  });
+
+  sendJson(room.hostWs, {
+    type: 'peer_joined',
+    code: room.code,
+    name: guestName,
+    profile: guestProfile
+  });
+
+  sendRoomStateSync(room);
+  broadcastSystemChat(room, `${guestName} đã tham gia phòng.`);
+
+  console.log(`[Relay] "${guestName}" joined room ${room.code}.`);
+}
+
 const server = http.createServer((req, res) => {
   const path = (req.url || '/').split('?')[0];
   if ((req.method === 'GET' || req.method === 'HEAD') && (path === '/' || path === '/healthz')) {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end(req.method === 'HEAD' ? undefined : 'Aira Relay Server OK');
+    return;
+  }
+
+  if (req.method === 'GET' && path === '/rooms') {
+    const publicRooms = getPublicRoomsList();
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Access-Control-Allow-Origin': '*'
+    });
+    res.end(JSON.stringify({
+      ok: true,
+      count: publicRooms.length,
+      rooms: publicRooms
+    }));
     return;
   }
 
@@ -275,7 +486,7 @@ wss.on('connection', (ws) => {
     try {
       msg = JSON.parse(rawText);
     } catch {
-      sendJson(ws, { type: 'error', message: 'Invalid JSON payload.' });
+      sendJson(ws, { type: 'error', code: 'INVALID_JSON', message: 'Invalid JSON payload.' });
       return;
     }
 
@@ -289,6 +500,14 @@ wss.on('connection', (ws) => {
         return;
       }
 
+      case 'list_rooms': {
+        sendJson(ws, {
+          type: 'room_list',
+          rooms: getPublicRoomsList()
+        });
+        return;
+      }
+
       case 'create_room': {
         if (ws._roomCode) {
           removeFromRoom(ws, 'Chuyển phòng mới.');
@@ -296,18 +515,34 @@ wss.on('connection', (ws) => {
 
         const code = generateUniqueRoomCode();
         if (!code) {
-          sendJson(ws, { type: 'error', message: 'Server đầy phòng, vui lòng thử lại.' });
+          sendJson(ws, { type: 'error', code: 'SERVER_FULL', message: 'Server đầy phòng, vui lòng thử lại.' });
           return;
         }
 
-        const hostName = String(msg.name || 'Player 1').slice(0, 24);
+        const fallbackHostName = sanitizeText(msg.name, MAX_PLAYER_NAME_LEN, 'Player 1');
+        const hostProfile = normalizeProfile(msg.profile, fallbackHostName);
+        const hostName = hostProfile.name;
+        const roomName = sanitizeText(msg.roomName, MAX_ROOM_NAME_LEN, sanitizeText(`PHÒNG CỦA ${hostName}`, MAX_ROOM_NAME_LEN, 'PHÒNG PVP'));
+        const password = typeof msg.password === 'string' ? msg.password.trim().slice(0, 32) : '';
+        const isPrivate = Boolean(msg.isPrivate);
+        const mode = normalizeMode(msg.mode);
         const hostToken = generateSessionToken();
-        rooms.set(code, {
+
+        const room = {
           code,
+          roomName,
+          password,
+          isPrivate,
+          mode,
+          phase: 'lobby',
           hostWs: ws,
           guestWs: null,
           hostName,
           guestName: '',
+          hostProfile,
+          guestProfile: null,
+          guestReady: false,
+          lastChatAtByRole: { host: 0, guest: 0 },
           hostToken,
           guestToken: null,
           hostGraceTimer: null,
@@ -315,72 +550,239 @@ wss.on('connection', (ws) => {
           pendingForHost: [],
           pendingForGuest: [],
           createdAt: Date.now()
-        });
+        };
+        rooms.set(code, room);
 
         ws._roomCode = code;
         ws._role = 'host';
         ws._intentionalLeave = false;
 
+        const snapshot = buildRoomStateSnapshot(room);
         sendJson(ws, {
           type: 'room_created',
           code,
           role: 'host',
           sessionToken: hostToken,
-          hostName
+          hostName,
+          roomState: snapshot
         });
-        console.log(`[Relay] Room ${code} created by "${hostName}". Active rooms: ${rooms.size}`);
+        sendRoomStateSync(room, ws);
+        console.log(`[Relay] Room ${code} ("${roomName}", mode=${mode}, private=${isPrivate}, pw=${Boolean(password)}) created by "${hostName}". Active rooms: ${rooms.size}`);
         return;
       }
 
       case 'join_room': {
         const code = String(msg.code || '').trim();
         if (!/^\d{6}$/.test(code)) {
-          sendJson(ws, { type: 'error', message: 'Mã phòng phải gồm đúng 6 chữ số.' });
+          sendJson(ws, { type: 'error', code: 'INVALID_CODE', message: 'Mã phòng phải gồm đúng 6 chữ số.' });
           return;
         }
 
         const room = rooms.get(code);
         if (!room || !room.hostWs || room.hostWs.readyState !== WebSocket.OPEN) {
-          sendJson(ws, { type: 'error', message: `Không tìm thấy phòng mã ${code}.` });
+          sendJson(ws, { type: 'error', code: 'ROOM_NOT_FOUND', message: `Không tìm thấy phòng mã ${code}.` });
+          return;
+        }
+
+        if (room.phase !== 'lobby') {
+          sendJson(ws, { type: 'error', code: 'ROOM_ALREADY_STARTED', message: `Phòng ${code} đã bắt đầu chọn tướng hoặc đang thi đấu.` });
           return;
         }
 
         if ((room.guestWs && room.guestWs.readyState === WebSocket.OPEN) || room.guestGraceTimer) {
-          sendJson(ws, { type: 'error', message: `Phòng ${code} đã đủ 2 người chơi (2/2).` });
+          sendJson(ws, { type: 'error', code: 'ROOM_FULL', message: `Phòng ${code} đã đủ 2 người chơi (2/2).` });
           return;
         }
 
-        if (ws._roomCode) {
-          removeFromRoom(ws, 'Chuyển phòng.');
+        if (room.password) {
+          const providedPw = typeof msg.password === 'string' ? msg.password.trim() : '';
+          if (providedPw !== room.password) {
+            sendJson(ws, { type: 'error', code: 'WRONG_PASSWORD', message: 'Mật khẩu phòng không chính xác.' });
+            return;
+          }
         }
 
-        const guestName = String(msg.name || 'Player 2').slice(0, 24);
-        const guestToken = generateSessionToken();
-        room.guestWs = ws;
-        room.guestName = guestName;
-        room.guestToken = guestToken;
-        room.pendingForGuest.length = 0;
+        completeGuestJoinRoom(ws, room, msg);
+        return;
+      }
+
+      case 'quick_join': {
+        const rawMode = String(msg.mode || '').trim().toLowerCase();
+        const wantMode = (rawMode === '1v1' || rawMode === '3v3') ? rawMode : '';
+
+        let matchedRoom = null;
+        rooms.forEach((room) => {
+          if (matchedRoom) return;
+          if (!room.hostWs || room.hostWs.readyState !== WebSocket.OPEN) return;
+          if (room.phase !== 'lobby') return;
+          if (room.isPrivate) return;
+          if (room.password) return;
+          if ((room.guestWs && room.guestWs.readyState === WebSocket.OPEN) || room.guestGraceTimer) return;
+          if (wantMode && room.mode !== wantMode) return;
+          matchedRoom = room;
+        });
+
+        if (!matchedRoom) {
+          sendJson(ws, {
+            type: 'error',
+            code: 'NO_PUBLIC_ROOM',
+            message: 'Hiện chưa có phòng công khai nào đang chờ.'
+          });
+          return;
+        }
+
+        completeGuestJoinRoom(ws, matchedRoom, msg);
+        return;
+      }
+
+      case 'lobby_chat': {
+        const code = ws._roomCode;
+        if (!code) return;
+        const room = rooms.get(code);
+        if (!room) return;
+
+        const role = ws === room.hostWs ? 'host' : (ws === room.guestWs ? 'guest' : '');
+        if (!role) return;
+
+        const text = sanitizeText(msg.text, MAX_CHAT_TEXT_LEN, '');
+        if (!text) return;
+
+        const now = Date.now();
+        const lastAt = room.lastChatAtByRole[role] || 0;
+        if (now - lastAt < LOBBY_CHAT_COOLDOWN_MS) {
+          return;
+        }
+        room.lastChatAtByRole[role] = now;
+
+        const profile = role === 'host' ? room.hostProfile : room.guestProfile;
+        const senderName = profile && profile.name ? profile.name : (role === 'host' ? room.hostName : room.guestName);
+        const avatarId = profile && typeof profile.avatarId === 'number' ? profile.avatarId : 0;
+
+        broadcastLobbyChat(room, {
+          type: 'lobby_chat',
+          senderRole: role,
+          senderName,
+          avatarId,
+          text,
+          ts: now
+        });
+        return;
+      }
+
+      case 'lobby_ready': {
+        const code = ws._roomCode;
+        if (!code) return;
+        const room = rooms.get(code);
+        if (!room || ws !== room.guestWs || room.phase !== 'lobby') return;
+
+        const nextReady = Boolean(msg.ready);
+        if (room.guestReady === nextReady) return;
+
+        room.guestReady = nextReady;
+        sendRoomStateSync(room);
+        broadcastSystemChat(room, nextReady ? `${room.guestName} đã sẵn sàng.` : `${room.guestName} đã hủy sẵn sàng.`);
+        return;
+      }
+
+      case 'lobby_set_mode': {
+        const code = ws._roomCode;
+        if (!code) return;
+        const room = rooms.get(code);
+        if (!room || ws !== room.hostWs || room.phase !== 'lobby') return;
+
+        const nextMode = normalizeMode(msg.mode);
+        if (room.mode === nextMode) return;
+
+        room.mode = nextMode;
+        room.guestReady = false;
+        sendRoomStateSync(room);
+        broadcastSystemChat(room, `Chủ phòng đã đổi thể thức sang ${nextMode === '3v3' ? '3VS3' : '1VS1'}.`);
+        return;
+      }
+
+      case 'kick_guest': {
+        const code = ws._roomCode;
+        if (!code) return;
+        const room = rooms.get(code);
+        if (!room || ws !== room.hostWs) return;
+        if (!room.guestWs && !room.guestGraceTimer && !room.guestName) return;
+
+        const kickedName = room.guestName || 'Đối thủ';
+        const guestWs = room.guestWs;
+
         clearGraceTimer(room, 'guest');
-        ws._roomCode = code;
-        ws._role = 'guest';
-        ws._intentionalLeave = false;
+        if (guestWs) {
+          guestWs._roomCode = null;
+          guestWs._role = null;
+          guestWs._intentionalLeave = true;
+          if (guestWs.readyState === WebSocket.OPEN) {
+            sendJson(guestWs, {
+              type: 'kicked',
+              message: 'Bạn đã bị chủ phòng mời ra khỏi phòng.'
+            });
+          }
+        }
 
-        sendJson(ws, {
-          type: 'room_joined',
-          code,
-          role: 'guest',
-          sessionToken: guestToken,
-          hostName: room.hostName,
-          guestName
-        });
+        resetGuestSlotInRoom(room);
+        sendRoomStateSync(room, room.hostWs);
+        broadcastSystemChat(room, `Đã mời ${kickedName} ra khỏi phòng.`);
+        console.log(`[Relay] Host kicked guest "${kickedName}" from room ${code}.`);
+        return;
+      }
 
-        sendJson(room.hostWs, {
-          type: 'peer_joined',
-          code,
-          name: guestName
-        });
+      case 'lobby_start_select': {
+        const code = ws._roomCode;
+        if (!code) return;
+        const room = rooms.get(code);
+        if (!room || ws !== room.hostWs) return;
 
-        console.log(`[Relay] "${guestName}" joined room ${code}.`);
+        if (room.phase !== 'lobby') {
+          return;
+        }
+        if (!room.guestWs || room.guestWs.readyState !== WebSocket.OPEN || !room.guestReady) {
+          sendJson(ws, {
+            type: 'error',
+            code: 'GUEST_NOT_READY',
+            message: 'Cần đối thủ vào phòng và bấm Sẵn Sàng trước khi chọn tướng.'
+          });
+          return;
+        }
+
+        room.phase = 'select';
+        const payload = {
+          type: 'lobby_start_select',
+          mode: room.mode,
+          code: room.code
+        };
+        sendJson(room.hostWs, payload);
+        sendJson(room.guestWs, payload);
+        sendRoomStateSync(room);
+        console.log(`[Relay] Room ${code} entering character select (mode=${room.mode}).`);
+        return;
+      }
+
+      case 'profile_update': {
+        const code = ws._roomCode;
+        if (!code) return;
+        const room = rooms.get(code);
+        if (!room) return;
+
+        const role = ws === room.hostWs ? 'host' : (ws === room.guestWs ? 'guest' : '');
+        if (!role) return;
+
+        const fallback = role === 'host' ? room.hostName : room.guestName;
+        const updated = normalizeProfile(msg.profile || msg, fallback);
+        if (role === 'host') {
+          room.hostProfile = updated;
+          room.hostName = updated.name;
+        } else {
+          room.guestProfile = updated;
+          room.guestName = updated.name;
+        }
+
+        if (room.phase === 'lobby') {
+          sendRoomStateSync(room);
+        }
         return;
       }
 
@@ -391,13 +793,13 @@ wss.on('connection', (ws) => {
 
         const room = rooms.get(code);
         if (!room || !role || !sessionToken) {
-          sendJson(ws, { type: 'error', message: 'Không thể nối lại phòng (phòng đã đóng hoặc token không hợp lệ).' });
+          sendJson(ws, { type: 'error', code: 'REJOIN_FAILED', message: 'Không thể nối lại phòng (phòng đã đóng hoặc token không hợp lệ).' });
           return;
         }
 
         const expectedToken = role === 'host' ? room.hostToken : room.guestToken;
         if (!expectedToken || sessionToken !== expectedToken) {
-          sendJson(ws, { type: 'error', message: 'Không thể nối lại phòng (phòng đã đóng hoặc token không hợp lệ).' });
+          sendJson(ws, { type: 'error', code: 'REJOIN_FAILED', message: 'Không thể nối lại phòng (phòng đã đóng hoặc token không hợp lệ).' });
           return;
         }
 
@@ -433,8 +835,10 @@ wss.on('connection', (ws) => {
           code,
           role,
           hostName: room.hostName,
-          guestName: room.guestName
+          guestName: room.guestName,
+          roomState: buildRoomStateSnapshot(room)
         });
+        sendRoomStateSync(room);
 
         const pendingQueue = role === 'host' ? room.pendingForHost : room.pendingForGuest;
         if (pendingQueue && pendingQueue.length > 0) {
@@ -464,6 +868,12 @@ wss.on('connection', (ws) => {
         if (!code) return;
         const room = rooms.get(code);
         if (!room) return;
+
+        if (msg.type === 'start_match' || msg.type === 'round_start_3v3') {
+          room.phase = 'match';
+        } else if (msg.type === 'rematch_decline') {
+          room.phase = 'select';
+        }
 
         const isFromHost = ws === room.hostWs;
         const targetWs = isFromHost ? room.guestWs : room.hostWs;
