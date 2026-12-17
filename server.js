@@ -87,6 +87,8 @@ function removeFromRoom(ws, reason) {
         reason: reason || 'Host đã thoát phòng.'
       });
     }
+    room.pendingForHost.length = 0;
+    room.pendingForGuest.length = 0;
     rooms.delete(code);
     console.log(`[Relay] Room ${code} closed (host left). Active rooms: ${rooms.size}`);
   } else if (room.guestWs === ws || (role === 'guest' && !room.guestWs)) {
@@ -94,6 +96,7 @@ function removeFromRoom(ws, reason) {
     room.guestWs = null;
     room.guestName = '';
     room.guestToken = null;
+    room.pendingForGuest.length = 0;
     if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
       sendJson(room.hostWs, {
         type: 'peer_left',
@@ -134,6 +137,8 @@ function startReconnectGrace(ws) {
           reason: 'Kết nối đã đóng.'
         });
       }
+      room.pendingForHost.length = 0;
+      room.pendingForGuest.length = 0;
       rooms.delete(code);
       console.log(`[Relay] Room ${code} closed (host reconnect grace expired). Active rooms: ${rooms.size}`);
     }, RECONNECT_GRACE_MS);
@@ -147,6 +152,7 @@ function startReconnectGrace(ws) {
       if (rooms.get(code) !== room || room.guestWs) return;
       room.guestName = '';
       room.guestToken = null;
+      room.pendingForGuest.length = 0;
       if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
         sendJson(room.hostWs, {
           type: 'peer_left',
@@ -174,7 +180,7 @@ const server = http.createServer((req, res) => {
   res.end('Not Found');
 });
 
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, perMessageDeflate: false });
 
 wss.on('connection', (ws) => {
   ws._lastActivityMs = Date.now();
@@ -232,6 +238,8 @@ wss.on('connection', (ws) => {
           guestToken: null,
           hostGraceTimer: null,
           guestGraceTimer: null,
+          pendingForHost: [],
+          pendingForGuest: [],
           createdAt: Date.now()
         });
 
@@ -277,6 +285,7 @@ wss.on('connection', (ws) => {
         room.guestWs = ws;
         room.guestName = guestName;
         room.guestToken = guestToken;
+        room.pendingForGuest.length = 0;
         clearGraceTimer(room, 'guest');
         ws._roomCode = code;
         ws._role = 'guest';
@@ -353,6 +362,25 @@ wss.on('connection', (ws) => {
           guestName: room.guestName
         });
 
+        const pendingQueue = role === 'host' ? room.pendingForHost : room.pendingForGuest;
+        if (pendingQueue && pendingQueue.length > 0) {
+          const toFlush = pendingQueue.splice(0, pendingQueue.length);
+          for (let i = 0; i < toFlush.length; i++) {
+            try {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(toFlush[i], (err) => {
+                  if (err) {
+                    // Ignore send errors on closing socket
+                  }
+                });
+              }
+            } catch {
+              // Ignore synchronous send errors
+            }
+          }
+          console.log(`[Relay] Flushed ${toFlush.length} buffered packet(s) to ${role} in room ${code}.`);
+        }
+
         const peerWs = role === 'host' ? room.guestWs : room.hostWs;
         if (peerWs && peerWs.readyState === WebSocket.OPEN) {
           sendJson(peerWs, { type: 'peer_rejoined', role });
@@ -375,7 +403,8 @@ wss.on('connection', (ws) => {
         const room = rooms.get(code);
         if (!room) return;
 
-        const targetWs = ws === room.hostWs ? room.guestWs : room.hostWs;
+        const isFromHost = ws === room.hostWs;
+        const targetWs = isFromHost ? room.guestWs : room.hostWs;
         try {
           if (targetWs && targetWs.readyState === WebSocket.OPEN) {
             targetWs.send(rawText, (err) => {
@@ -383,6 +412,17 @@ wss.on('connection', (ws) => {
                 // Ignore send errors on closing socket
               }
             });
+          } else if (msg.type !== 'state') {
+            const targetInGrace = isFromHost
+              ? (!room.guestWs && Boolean(room.guestGraceTimer))
+              : (!room.hostWs && Boolean(room.hostGraceTimer));
+            if (targetInGrace) {
+              const queue = isFromHost ? room.pendingForGuest : room.pendingForHost;
+              if (queue.length >= 64) {
+                queue.shift();
+              }
+              queue.push(rawText);
+            }
           }
         } catch {
           // Ignore synchronous send errors
