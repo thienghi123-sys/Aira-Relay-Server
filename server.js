@@ -38,6 +38,115 @@ const MAX_CHAT_TEXT_LEN = 120;
  *   createdAt: number
  * }>
  */
+const MAP_SELECT_DURATION_MS = 15000;
+const MIN_MAP_ID = 0;
+const MAX_MAP_ID = 7;
+
+function clampMapId(value, fallback = 0) {
+  const parsed = parseInt(value, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(MIN_MAP_ID, Math.min(MAX_MAP_ID, parsed));
+}
+
+function createDefaultMapSelectState() {
+  return {
+    active: false,
+    hostPick: 0,
+    guestPick: 0,
+    hostConfirmed: false,
+    guestConfirmed: false,
+    mapPlan: [],
+    deadlineAt: 0,
+    resolved: false,
+    timer: null
+  };
+}
+
+function clearMapSelectTimer(room) {
+  if (room && room.mapSelect && room.mapSelect.timer) {
+    clearTimeout(room.mapSelect.timer);
+    room.mapSelect.timer = null;
+  }
+}
+
+function resetRoomMapSelect(room) {
+  if (!room) return;
+  clearMapSelectTimer(room);
+  room.mapSelect = createDefaultMapSelectState();
+}
+
+function broadcastToRoom(room, payload) {
+  if (!room) return;
+  if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+    sendJson(room.hostWs, payload);
+  }
+  if (room.guestWs && room.guestWs.readyState === WebSocket.OPEN) {
+    sendJson(room.guestWs, payload);
+  }
+}
+
+function broadcastMapSelectState(room) {
+  if (!room) return;
+  if (!room.mapSelect) room.mapSelect = createDefaultMapSelectState();
+  const ms = room.mapSelect;
+  const remainingSec = ms.active && ms.deadlineAt > 0
+    ? Math.max(0, Math.ceil((ms.deadlineAt - Date.now()) / 1000))
+    : 0;
+  broadcastToRoom(room, {
+    type: 'map_select_state',
+    active: Boolean(ms.active),
+    hostPick: clampMapId(ms.hostPick, 0),
+    guestPick: clampMapId(ms.guestPick, 0),
+    hostConfirmed: Boolean(ms.hostConfirmed),
+    guestConfirmed: Boolean(ms.guestConfirmed),
+    remainingSec,
+    mode: room.mode
+  });
+}
+
+function resolveRoomMapPlan(room) {
+  if (!room) return null;
+  if (!room.mapSelect) room.mapSelect = createDefaultMapSelectState();
+  const ms = room.mapSelect;
+  if (ms.resolved) return ms.mapPlan;
+
+  clearMapSelectTimer(room);
+  ms.active = false;
+  ms.resolved = true;
+  ms.deadlineAt = 0;
+
+  const p1Map = clampMapId(ms.hostPick, 0);
+  const p2Map = clampMapId(ms.guestPick, 0);
+  let mapPlan;
+
+  if (p1Map === p2Map) {
+    mapPlan = [p1Map, p1Map, p1Map, p1Map, p1Map];
+  } else if (room.mode === '3v3') {
+    const first = Math.random() < 0.5 ? p1Map : p2Map;
+    const second = first === p1Map ? p2Map : p1Map;
+    const r3 = Math.random() < 0.5 ? first : second;
+    const r4 = r3 === first ? second : first;
+    const r5 = Math.random() < 0.5 ? first : second;
+    mapPlan = [first, second, r3, r4, r5];
+  } else {
+    const chosen = Math.random() < 0.5 ? p1Map : p2Map;
+    mapPlan = [chosen, chosen, chosen, chosen, chosen];
+  }
+
+  ms.mapPlan = mapPlan;
+  const resolvedPayload = {
+    type: 'map_plan_resolved',
+    p1Map,
+    p2Map,
+    mode: room.mode,
+    mapPlan,
+    selectedRound1Map: mapPlan[0]
+  };
+  broadcastToRoom(room, resolvedPayload);
+  console.log(`[Relay] Room ${room.code} map plan resolved (mode=${room.mode}, p1=${p1Map}, p2=${p2Map}, plan=[${mapPlan.join(',')}]).`);
+  return mapPlan;
+}
+
 const rooms = new Map();
 
 function generateSessionToken() {
@@ -272,6 +381,7 @@ function sendJson(ws, obj) {
 function resetGuestSlotInRoom(room) {
   if (!room) return;
   clearGraceTimer(room, 'guest');
+  resetRoomMapSelect(room);
   room.guestWs = null;
   room.guestName = '';
   room.guestProfile = null;
@@ -298,6 +408,7 @@ function removeFromRoom(ws, reason) {
   if (room.hostWs === ws || (role === 'host' && !room.hostWs)) {
     clearGraceTimer(room, 'host');
     clearGraceTimer(room, 'guest');
+    clearMapSelectTimer(room);
     if (room.guestWs && room.guestWs.readyState === WebSocket.OPEN) {
       room.guestWs._roomCode = null;
       room.guestWs._role = null;
@@ -349,6 +460,7 @@ function startReconnectGrace(ws) {
       room.hostGraceTimer = null;
       if (rooms.get(code) !== room || room.hostWs) return;
       clearGraceTimer(room, 'guest');
+      clearMapSelectTimer(room);
       if (room.guestWs && room.guestWs.readyState === WebSocket.OPEN) {
         room.guestWs._roomCode = null;
         room.guestWs._role = null;
@@ -549,6 +661,7 @@ wss.on('connection', (ws) => {
           guestGraceTimer: null,
           pendingForHost: [],
           pendingForGuest: [],
+          mapSelect: createDefaultMapSelectState(),
           createdAt: Date.now()
         };
         rooms.set(code, room);
@@ -749,6 +862,7 @@ wss.on('connection', (ws) => {
         }
 
         room.phase = 'select';
+        resetRoomMapSelect(room);
         const payload = {
           type: 'lobby_start_select',
           mode: room.mode,
@@ -856,6 +970,111 @@ wss.on('connection', (ws) => {
         return;
       }
 
+      case 'map_select_begin': {
+        const code = ws._roomCode;
+        if (!code) return;
+        const room = rooms.get(code);
+        if (!room) return;
+        if (ws !== room.hostWs) return;
+
+        resetRoomMapSelect(room);
+        room.mapSelect.active = true;
+        room.mapSelect.deadlineAt = Date.now() + MAP_SELECT_DURATION_MS;
+        room.mapSelect.timer = setTimeout(() => {
+          if (rooms.get(code) !== room) return;
+          if (room.mapSelect && room.mapSelect.active && !room.mapSelect.resolved) {
+            resolveRoomMapPlan(room);
+          }
+        }, MAP_SELECT_DURATION_MS + 250);
+        broadcastMapSelectState(room);
+        console.log(`[Relay] Room ${code} entered map_select phase (mode=${room.mode}).`);
+        return;
+      }
+
+      case 'map_pick': {
+        const code = ws._roomCode;
+        if (!code) return;
+        const room = rooms.get(code);
+        if (!room) return;
+        if (!room.mapSelect) room.mapSelect = createDefaultMapSelectState();
+        if (!room.mapSelect.active || room.mapSelect.resolved) return;
+
+        const mapId = clampMapId(msg.mapId, 0);
+        if (ws === room.hostWs) {
+          if (room.mapSelect.hostConfirmed) return;
+          room.mapSelect.hostPick = mapId;
+        } else if (ws === room.guestWs) {
+          if (room.mapSelect.guestConfirmed) return;
+          room.mapSelect.guestPick = mapId;
+        } else {
+          return;
+        }
+        broadcastMapSelectState(room);
+        return;
+      }
+
+      case 'map_confirm': {
+        const code = ws._roomCode;
+        if (!code) return;
+        const room = rooms.get(code);
+        if (!room) return;
+        if (!room.mapSelect) room.mapSelect = createDefaultMapSelectState();
+        if (!room.mapSelect.active || room.mapSelect.resolved) return;
+
+        const mapId = clampMapId(msg.mapId, 0);
+        if (ws === room.hostWs) {
+          room.mapSelect.hostPick = mapId;
+          room.mapSelect.hostConfirmed = true;
+        } else if (ws === room.guestWs) {
+          room.mapSelect.guestPick = mapId;
+          room.mapSelect.guestConfirmed = true;
+        } else {
+          return;
+        }
+        broadcastMapSelectState(room);
+        if (room.mapSelect.hostConfirmed && room.mapSelect.guestConfirmed) {
+          resolveRoomMapPlan(room);
+        }
+        return;
+      }
+
+      case 'map_timeout': {
+        const code = ws._roomCode;
+        if (!code) return;
+        const room = rooms.get(code);
+        if (!room || !room.mapSelect) return;
+        if (!room.mapSelect.active || room.mapSelect.resolved) return;
+        if (ws === room.hostWs && !room.mapSelect.hostConfirmed && msg.mapId !== undefined) {
+          room.mapSelect.hostPick = clampMapId(msg.mapId, room.mapSelect.hostPick);
+        } else if (ws === room.guestWs && !room.mapSelect.guestConfirmed && msg.mapId !== undefined) {
+          room.mapSelect.guestPick = clampMapId(msg.mapId, room.mapSelect.guestPick);
+        }
+        resolveRoomMapPlan(room);
+        return;
+      }
+
+      case 'map_event_sync': {
+        const code = ws._roomCode;
+        if (!code) return;
+        const room = rooms.get(code);
+        if (!room || ws !== room.hostWs) return;
+        const targetWs = room.guestWs;
+        try {
+          if (targetWs && targetWs.readyState === WebSocket.OPEN) {
+            targetWs.send(rawText, (err) => {
+              if (err) {
+                // Ignore send errors on closing socket
+              }
+            });
+          } else if (!room.guestWs && Boolean(room.guestGraceTimer)) {
+            enqueuePendingPacket(room.pendingForGuest, msg, rawText);
+          }
+        } catch {
+          // Ignore synchronous send errors
+        }
+        return;
+      }
+
       case 'leave_room': {
         ws._intentionalLeave = true;
         removeFromRoom(ws, 'Người chơi đã rời phòng.');
@@ -939,6 +1158,7 @@ wss.on('close', () => {
   rooms.forEach((room) => {
     clearGraceTimer(room, 'host');
     clearGraceTimer(room, 'guest');
+    clearMapSelectTimer(room);
   });
   rooms.clear();
 });
